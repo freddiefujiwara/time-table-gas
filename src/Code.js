@@ -1,4 +1,4 @@
-import { buildSpeakingMessage, buildSyncSpeechCommand, cellText_, desiredSyncRules, isValidTask, planSync } from './alarmRulePlan.js';
+import { buildSpeakingMessage, buildSyncSpeechCommand, desiredSyncRules, isValidTask, planSync } from './alarmRulePlan.js';
 
 export { buildSpeakingMessage, buildSyncSpeechCommand, desiredSyncRules, isValidTask, planSync };
 
