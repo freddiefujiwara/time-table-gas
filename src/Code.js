@@ -105,7 +105,7 @@ function callGroqViaWrapper(wrapperUrl, prompt, scriptProperties) {
   };
 
   try {
-    const response = UrlFetchApp.fetch(wrapperUrl, options);
+    const response = meteredFetch_(wrapperUrl, options);
     const json = JSON.parse(response.getContentText());
     if (json && json.error) {
       return "Error: " + (typeof json.error === 'string' ? json.error : JSON.stringify(json.error));
@@ -139,7 +139,7 @@ function callGroqDirect(scriptProperties, prompt) {
   };
 
   try {
-    const response = UrlFetchApp.fetch(apiUrl, options);
+    const response = meteredFetch_(apiUrl, options);
     const json = JSON.parse(response.getContentText());
     if (json && json.error) {
       return "Error: " + (json.error.message || JSON.stringify(json.error));
@@ -186,7 +186,7 @@ export function callAlarmApi(body) {
   if (!url || !token) {
     throw new Error('script properties ALARM_EXEC_URL / ALARM_SYNC_TOKEN are not set');
   }
-  const response = UrlFetchApp.fetch(url, {
+  const response = meteredFetch_(url, {
     method: 'post',
     contentType: 'text/plain',
     payload: JSON.stringify({ ...body, sync_token: token }),
@@ -272,7 +272,7 @@ export function listGroqModels() {
   };
 
   try {
-    const response = UrlFetchApp.fetch(apiUrl, options);
+    const response = meteredFetch_(apiUrl, options);
     const content = response.getContentText();
     Logger.log("Available Models: " + content);
     return content;
@@ -281,4 +281,68 @@ export function listGroqModels() {
     Logger.log(errorMsg);
     return errorMsg;
   }
+}
+
+// --- UrlFetch usage meter ---
+// Counts UrlFetchApp.fetch/fetchAll per Pacific-time day in script
+// properties (urlfetch_count_YYYY-MM-DD, 14 days kept). Best-effort:
+// metering failures never block the real request.
+function urlFetchPacificDate_(date) {
+  date = date || new Date();
+  try {
+    if (typeof Utilities !== 'undefined' && Utilities && Utilities.formatDate) {
+      return Utilities.formatDate(date, 'America/Los_Angeles', 'yyyy-MM-dd');
+    }
+  } catch (e) { /* fall through */ }
+  var parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  var part = function (t) { return parts.find(function (p) { return p.type === t; }).value; };
+  return part('year') + '-' + part('month') + '-' + part('day');
+}
+function recordUrlFetch_(count) {
+  try {
+    var n = Math.floor(Number(count == null ? 1 : count));
+    if (!isFinite(n) || n <= 0) return;
+    var props = PropertiesService.getScriptProperties();
+    var today = urlFetchPacificDate_();
+    var key = 'urlfetch_count_' + today;
+    var current = parseInt(props.getProperty(key), 10);
+    props.setProperty(key, String((isFinite(current) && current > 0 ? current : 0) + n));
+    if (props.getProperties && props.deleteProperty) {
+      var cutoffDate = new Date(today + 'T00:00:00Z');
+      cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
+      var cutoff = cutoffDate.toISOString().slice(0, 10);
+      Object.keys(props.getProperties()).forEach(function (k) {
+        var m = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (m && m[1] < cutoff) props.deleteProperty(k);
+      });
+    }
+  } catch (e) { /* metering only */ }
+}
+function meteredFetch_() {
+  recordUrlFetch_(1);
+  return UrlFetchApp.fetch.apply(UrlFetchApp, arguments);
+}
+function meteredFetchAll_(requests) {
+  recordUrlFetch_(requests && requests.length ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+}
+function urlFetchStats_() {
+  var counts = {};
+  try {
+    var all = PropertiesService.getScriptProperties().getProperties();
+    Object.keys(all).forEach(function (k) {
+      var m = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (m) counts[m[1]] = parseInt(all[k], 10) || 0;
+    });
+  } catch (e) { /* empty */ }
+  return counts;
+}
+function urlFetchStatsResponse_(e) {
+  var action = e && e.parameter && e.parameter.action;
+  if (!action && e && e.postData && e.postData.contents) {
+    try { action = JSON.parse(e.postData.contents).action; } catch (err) { /* ignore */ }
+  }
+  if (action !== 'urlfetch_stats') return null;
+  return ContentService.createTextOutput(JSON.stringify({ ok: true, counts: urlFetchStats_() }))
+    .setMimeType(ContentService.MimeType.JSON);
 }
