@@ -23,10 +23,18 @@ export const getSpeakerApiUrl = () => {
  * trigger-driven path below), so it is disabled. The stub stays so old
  * callers get a clear error instead of the data.
  */
-export function doGet() {
-  return ContentService.createTextOutput(
-    JSON.stringify({ ok: false, error: 'this endpoint is disabled' })
-  ).setMimeType(ContentService.MimeType.JSON);
+export function doGet(e) {
+  try {
+    // The one exception to the disabled endpoint: the UrlFetch meter
+    // readout, behind the URLFETCH_STATS_TOKEN script property.
+    var stats = urlFetchStatsResponse_(e);
+    if (stats) return stats;
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: false, error: 'this endpoint is disabled' })
+    ).setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    flushUrlFetchCount_();
+  }
 }
 
 /**
@@ -46,6 +54,14 @@ function errorText_(e) {
  * Cleans spaces from the message text and updates the spreadsheet if not empty.
  */
 export function refreshMessageText() {
+  try {
+    refreshMessageText_();
+  } finally {
+    flushUrlFetchCount_();
+  }
+}
+
+function refreshMessageText_() {
   const sheet = SpreadsheetApp.getActiveSheet();
   const range = sheet.getDataRange();
   const values = range.getValues();
@@ -204,6 +220,14 @@ export function callAlarmApi(body) {
  * hourly; concurrent runs are skipped (the next run reconciles).
  */
 export function syncTimetableToAlarm() {
+  try {
+    syncTimetableToAlarm_();
+  } finally {
+    flushUrlFetchCount_();
+  }
+}
+
+function syncTimetableToAlarm_() {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(30 * 1000)) {
     Logger.log('timetable sync skipped: another run holds the lock');
@@ -261,6 +285,14 @@ export function setupTimetableSync() {
  * Utility function to list available Groq models for debugging
  */
 export function listGroqModels() {
+  try {
+    return listGroqModels_();
+  } finally {
+    flushUrlFetchCount_();
+  }
+}
+
+function listGroqModels_() {
   const scriptProperties = PropertiesService.getScriptProperties();
   const apiKey = scriptProperties.getProperty('GROQ_API_KEY');
   const apiUrl = "https://api.groq.com/openai/v1/models";
@@ -284,9 +316,20 @@ export function listGroqModels() {
 }
 
 // --- UrlFetch usage meter ---
-// Counts UrlFetchApp.fetch/fetchAll per Pacific-time day in script
-// properties (urlfetch_count_YYYY-MM-DD, 14 days kept). Best-effort:
-// metering failures never block the real request.
+// Counts UrlFetchApp.fetch/fetchAll per Pacific-time day
+// (urlfetch_count_YYYY-MM-DD in script properties, 14 days kept).
+// Counts are buffered in memory for the life of one execution and
+// written to script properties only on flush: when 50 are pending,
+// when a fetch happens 10+ seconds after the first pending count,
+// before urlfetch_stats is read, and at the exit of the main entry
+// points (flushUrlFetchCount_ in a finally). A flush is one
+// getProperty + one setProperty per pending day (normally one day).
+// Best-effort: metering failures never block the real request, and
+// metering itself uses no UrlFetch. Pending counts that could not be
+// flushed stay in memory and are retried on a later flush.
+var urlFetchPending_ = {};
+var urlFetchPendingTotal_ = 0;
+var urlFetchPendingSince_ = 0;
 function urlFetchPacificDate_(date) {
   date = date || new Date();
   try {
@@ -298,35 +341,61 @@ function urlFetchPacificDate_(date) {
   var part = function (t) { return parts.find(function (p) { return p.type === t; }).value; };
   return part('year') + '-' + part('month') + '-' + part('day');
 }
-function recordUrlFetch_(count) {
+export function flushUrlFetchCount_() {
+  try {
+    if (urlFetchPendingTotal_ <= 0) return;
+    var props = PropertiesService.getScriptProperties();
+    Object.keys(urlFetchPending_).forEach(function (day) {
+      var n = urlFetchPending_[day];
+      var key = 'urlfetch_count_' + day;
+      var current = parseInt(props.getProperty(key), 10);
+      props.setProperty(key, String((isFinite(current) && current > 0 ? current : 0) + n));
+      delete urlFetchPending_[day];
+      urlFetchPendingTotal_ -= n;
+    });
+    urlFetchPendingSince_ = 0;
+    try {
+      if (props.getProperties && props.deleteProperty) {
+        var today = urlFetchPacificDate_();
+        var cutoffDate = new Date(today + 'T00:00:00Z');
+        cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
+        var cutoff = cutoffDate.toISOString().slice(0, 10);
+        Object.keys(props.getProperties()).forEach(function (k) {
+          var m = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+          if (m && m[1] < cutoff) props.deleteProperty(k);
+        });
+      }
+    } catch (e) { /* cleanup is best-effort */ }
+  } catch (e) {
+    // Keep whatever is still pending; retry on a later flush, but not
+    // on every fetch in between.
+    urlFetchPendingSince_ = Date.now();
+  }
+}
+export function recordUrlFetch_(count) {
   try {
     var n = Math.floor(Number(count == null ? 1 : count));
     if (!isFinite(n) || n <= 0) return;
-    var props = PropertiesService.getScriptProperties();
-    var today = urlFetchPacificDate_();
-    var key = 'urlfetch_count_' + today;
-    var current = parseInt(props.getProperty(key), 10);
-    props.setProperty(key, String((isFinite(current) && current > 0 ? current : 0) + n));
-    if (props.getProperties && props.deleteProperty) {
-      var cutoffDate = new Date(today + 'T00:00:00Z');
-      cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
-      var cutoff = cutoffDate.toISOString().slice(0, 10);
-      Object.keys(props.getProperties()).forEach(function (k) {
-        var m = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
-        if (m && m[1] < cutoff) props.deleteProperty(k);
-      });
+    var now = Date.now();
+    if (urlFetchPendingTotal_ <= 0) urlFetchPendingSince_ = now;
+    var day = urlFetchPacificDate_();
+    urlFetchPending_[day] = (urlFetchPending_[day] || 0) + n;
+    urlFetchPendingTotal_ += n;
+    if (urlFetchPendingTotal_ >= 50 || now - urlFetchPendingSince_ >= 10000) {
+      flushUrlFetchCount_();
     }
   } catch (e) { /* metering only */ }
 }
-function meteredFetch_() {
+export function meteredFetch_() {
   recordUrlFetch_(1);
   return UrlFetchApp.fetch.apply(UrlFetchApp, arguments);
 }
-function meteredFetchAll_(requests) {
+export function meteredFetchAll_(requests) {
   recordUrlFetch_(requests && requests.length ? requests.length : 0);
   return UrlFetchApp.fetchAll(requests);
 }
-function urlFetchStats_() {
+export function urlFetchStats_() {
+  flushUrlFetchCount_();
   var counts = {};
   try {
     var all = PropertiesService.getScriptProperties().getProperties();
@@ -335,14 +404,35 @@ function urlFetchStats_() {
       if (m) counts[m[1]] = parseInt(all[k], 10) || 0;
     });
   } catch (e) { /* empty */ }
+  // Anything still pending could not be flushed; count it in memory
+  // so the readout is not short by that much.
+  Object.keys(urlFetchPending_).forEach(function (day) {
+    counts[day] = (counts[day] || 0) + urlFetchPending_[day];
+  });
   return counts;
 }
-function urlFetchStatsResponse_(e) {
+// action=urlfetch_stats readout, behind the URLFETCH_STATS_TOKEN
+// script property (fails closed while the property is unset: this
+// endpoint has no other owner authentication to reuse). Returns null
+// when the request is not for urlfetch_stats.
+export function urlFetchStatsResponse_(e) {
   var action = e && e.parameter && e.parameter.action;
-  if (!action && e && e.postData && e.postData.contents) {
-    try { action = JSON.parse(e.postData.contents).action; } catch (err) { /* ignore */ }
+  var token = e && e.parameter && e.parameter.token;
+  if (e && e.postData && e.postData.contents) {
+    try {
+      var body = JSON.parse(e.postData.contents);
+      if (!action) action = body.action;
+      if (!token) token = body.token;
+    } catch (err) { /* ignore */ }
   }
   if (action !== 'urlfetch_stats') return null;
-  return ContentService.createTextOutput(JSON.stringify({ ok: true, counts: urlFetchStats_() }))
+  var expected = null;
+  try {
+    expected = PropertiesService.getScriptProperties().getProperty('URLFETCH_STATS_TOKEN');
+  } catch (err) { /* fail closed below */ }
+  var payload = expected && token === expected
+    ? { ok: true, counts: urlFetchStats_() }
+    : { ok: false, error: 'Unauthorized.' };
+  return ContentService.createTextOutput(JSON.stringify(payload))
     .setMimeType(ContentService.MimeType.JSON);
 }
